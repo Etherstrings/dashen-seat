@@ -1,7 +1,7 @@
 {
   "name": "dashen-seat",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "OWCS 2026 广州 · 3D 全景图绑座位（网易大神小游戏专区静态包）",
   "type": "module",
   "scripts": {

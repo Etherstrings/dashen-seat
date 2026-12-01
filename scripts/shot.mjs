@@ -94,7 +94,7 @@ try {
   await send("Emulation.setTouchEmulationEnabled", { enabled: true });
   await send("Page.navigate", { url: page });
   await until(`document.querySelector("#veil")?.hidden === true`);
-  const mode = await evaluate(`document.querySelector("#c2d").hidden ? "3d" : "2d"`);
+  const mode = await evaluate(`document.querySelector("#v2").hidden ? "3d" : "2d"`);
   const gl = await evaluate(`(() => { const c = document.createElement("canvas"); return !!(c.getContext("webgl2") || c.getContext("webgl")); })()`);
   console.log(`webgl available: ${gl}; page shows: ${mode}; demo badge: ${await evaluate(`!!document.querySelector(".badge")`)}`);
   await sleep(1800);
@@ -120,11 +120,30 @@ try {
   await shot(mode === "3d" ? "figure-card" : "section-list");
   await evaluate(`document.querySelector(".sheet .x")?.click()`);
 
+  // The whole hall: the 标签 plates one reads sweeping it.
+  await click(".tools button", "全馆");
+  await sleep(2600);
+  await shot("whole-hall");
   if (mode === "3d") {
-    await click(".tools button", "平面图");
+    // First person: from one's own place, then from the stage.
+    await click(".tools button", "座位视角");
+    await sleep(3200);
+    await shot("seat-view");
+    await click(".tools button", "舞台视角");
+    await sleep(3200);
+    await shot("stage-view");
+    await click(".eye button", "退出");
+    // The 2D seat map: the whole hall, then one's own place seat by seat.
+    await click(".dims button", "2D 座位图");
+    await sleep(1200);
+    await click(".tools button", "全馆");
+    await sleep(1500);
+    await shot("2d-whole");
+    await click(".tools button", "我的位置");
+    await sleep(1800);
+    await shot("2d-seats");
+    await click(".dims button", "3D 视角");
     await sleep(400);
-    await shot("flat-plan");
-    await click(".tools button", "看 3D");
   }
 
   await click(".actions .btn", "生成座位海报");

@@ -1,12 +1,16 @@
 import "./style.css";
 import { cleanSeats, resolveAdapter, type DashenAdapter, type Profile, type SeatRecord } from "./adapter";
 import { loadConfig, type Day } from "./config";
-import { OVAL, SECTION_NAMES } from "./layout";
-import { drawPlan, maxRow, OUTER, sectionAt, type PlanView } from "./plan";
+import type { Figure, Panorama } from "./figures";
+import { LEVELS, levelOf, rowsOf, SECTION_NAMES, type Level } from "./layout";
+import { createPlan } from "./plan";
 import { drawPoster } from "./poster";
-import { createPanorama, type Figure, type Panorama } from "./scene";
+import { createPanorama } from "./scene";
 
-// OWCS 广州 · 座位全景图 for the 网易大神 小游戏专区. Everything here runs in
+// OWCS 广州 · 座位全景图 for the 网易大神 小游戏专区: the hall seat by seat as a
+// 3D view and a 2D seat map, first person from one's own place, any section
+// or the stage, and the players' 标签 on plates one reads across the hall.
+// Everything here runs in
 // the page: the host's adapter (window.DashenSeatAdapter) does accounts,
 // storage and 私信; without one it is 试玩模式 on localStorage. No request
 // leaves this package — no fetch, no XHR, no images, fonts or scripts from
@@ -45,10 +49,12 @@ const keyOf = (s: SeatRecord) => "u:" + s.id;
 let me: Profile | null = null;
 let day = cfg.days[0].day;
 const byDay = new Map<string, SeatRecord[]>();
-let pano: Panorama | null = null;
-let flat = false; // the 2D plan instead of the 3D hall
-let selected = ""; // the 2D plan's tapped section
-let planView: PlanView = { cx: 0, cy: 0, s: 1 };
+let pano: Panorama | null = null; // the 3D hall (none without WebGL)
+let plan: Panorama | null = null; // the 2D seat map
+let flat = false; // the 2D seat map instead of the 3D hall
+let eye = ""; // first person: where from (「我的座位」, 「E 区」, 「舞台上」)
+const view = () => (flat ? plan : pano);
+const both = () => [pano, plan].filter((v): v is Panorama => !!v);
 let status: "loading" | "ready" | "error" = "loading";
 let errorText = "";
 
@@ -75,11 +81,19 @@ function shell() {
       demo && h("span", { class: "badge", title: "没有接入大神账号，数据只存在这台手机里" }, "试玩模式"),
     ),
     h("nav", { class: "days", role: "tablist", id: "days" }),
+    h("nav", { class: "dims", role: "tablist", id: "dims" }),
     h("section", { class: "stage", id: "stage" },
-      h("canvas", { class: "c3d", id: "c3d", "aria-label": "3D 场馆，可以拖动、双指缩放" }),
-      h("div", { class: "figs", id: "figs" }),
-      h("div", { class: "here", id: "here", hidden: true }, "你在这"),
-      h("canvas", { class: "c2d", id: "c2d", hidden: true, "aria-label": "场馆平面图，点一个区看这个区的人" }),
+      h("div", { class: "view", id: "v3" },
+        h("canvas", { class: "c3d", id: "c3d", "aria-label": "3D 场馆，可以拖动、双指缩放，点看台看这个区的人" }),
+        h("div", { class: "figs", id: "figs" }),
+        h("div", { class: "here", id: "here", hidden: true }, "你在这"),
+      ),
+      h("div", { class: "view", id: "v2", hidden: true },
+        h("canvas", { class: "c2d", id: "c2d", "aria-label": "2D 座位图，可以拖动、双指缩放，点看台看这个区的人" }),
+        h("div", { class: "figs", id: "figs2" }),
+        h("div", { class: "here", id: "here2", hidden: true }, "你在这"),
+      ),
+      h("p", { class: "eye", id: "eye", hidden: true }),
       h("div", { class: "tools", id: "tools" }),
       h("div", { class: "veil", id: "veil" }),
     ),
@@ -100,15 +114,29 @@ function renderDays() {
 
 function renderTools() {
   const m = mine();
-  const tools: Kid[] = flat
-    ? [pano ? h("button", { type: "button", onclick: () => setFlat(false) }, "看 3D") : h("span", { class: "hint" }, "这台设备显示不了 3D，已换成平面图 · 点一个区看这个区的人")]
-    : [
-        h("button", { type: "button", disabled: !m, onclick: () => { pano?.spin(false); pano?.flyMe(); } }, "我的位置"),
-        h("button", { type: "button", onclick: () => { pano?.spin(false); pano?.flyAll(); } }, "全馆"),
-        h("button", { type: "button", onclick: () => pano?.spin(true) }, "转一圈"),
-        h("button", { type: "button", onclick: () => setFlat(true) }, "平面图"),
-      ];
+  // 2D 座位图 / 3D 视角.
+  fill($("#dims"),
+    h("button", { type: "button", role: "tab", "aria-selected": String(flat), class: flat ? "on" : "", onclick: () => setFlat(true) }, "2D 座位图"),
+    h("button", { type: "button", role: "tab", "aria-selected": String(!flat), class: flat ? "" : "on", disabled: !pano, onclick: () => setFlat(false) }, pano ? "3D 视角" : "3D 视角（这台设备不支持）"),
+  );
+  const leave = () => { pano?.spin(false); setEye(""); };
+  const tools: Kid[] = [
+    h("button", { type: "button", disabled: !m, onclick: () => { leave(); view()?.flyMe(); } }, "我的位置"),
+    !flat && h("button", { type: "button", class: eye === "我的座位" ? "on" : "", disabled: !m, onclick: () => { pano?.spin(false); setEye("我的座位"); pano?.flySeat(); } }, "座位视角"),
+    !flat && h("button", { type: "button", class: eye === "舞台上" ? "on" : "", onclick: () => { pano?.spin(false); setEye("舞台上"); pano?.lookStage(); } }, "舞台视角"),
+    h("button", { type: "button", onclick: () => { leave(); view()?.flyAll(); } }, "全馆"),
+    !flat && h("button", { type: "button", onclick: () => { setEye(""); pano?.spin(true); } }, "转一圈"),
+  ];
   fill($("#tools"), ...tools);
+  const hint = $("#eye");
+  hint.hidden = !eye || flat;
+  fill(hint, `第一人称 · ${eye} · 拖动环顾，双指缩放 `, h("button", { type: "button", onclick: () => { setEye(""); pano?.flyAll(); } }, "退出"));
+}
+
+// setEye says where first person is from («» for none) and redraws the tools.
+function setEye(from: string) {
+  eye = from;
+  if (status === "ready") renderTools();
 }
 
 function renderVeil() {
@@ -128,7 +156,8 @@ function figures(list: SeatRecord[]): Figure[] {
     name: s.nickname,
     section: s.section,
     row: s.row,
-    tag: s.tag,
+    // The nickname goes over the head; the preset 标签 on the plate one reads across the hall.
+    say: s.tag,
     role: cfg.showGameRole && s.role ? ROLE[s.role] : undefined,
     me: s === m,
   }));
@@ -137,38 +166,16 @@ function figures(list: SeatRecord[]): Figure[] {
 let flown = "";
 function renderStage() {
   const list = seats();
-  if (pano && !flat) {
-    pano.setFigures(figures(list), counts(list));
-    // Fly once per day shown: to the viewer's seat, or the whole hall.
-    if (flown !== day) {
-      flown = day;
-      const d = day;
-      setTimeout(() => d === day && (mine() ? pano?.flyMe() : pano?.flyAll()), 500);
-    }
+  for (const v of both()) v.setFigures(figures(list), counts(list));
+  // Fly once per day shown: to the viewer's seat, or the whole hall.
+  if (flown !== day) {
+    flown = day;
+    const d = day;
+    setTimeout(() => {
+      if (d !== day) return;
+      for (const v of both()) mine() ? v.flyMe() : v.flyAll();
+    }, 500);
   }
-  if (flat) drawFlat();
-}
-
-function drawFlat() {
-  const c = $<HTMLCanvasElement>("#c2d");
-  const w = c.clientWidth, hh = c.clientHeight;
-  if (!w || !hh) return;
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  c.width = Math.round(w * dpr);
-  c.height = Math.round(hh * dpr);
-  const ctx = c.getContext("2d");
-  if (!ctx) return;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, w, hh);
-  const s = Math.min((w - 12) / (2 * OUTER * OVAL), (hh - 12) / (2 * OUTER));
-  planView = { cx: w / 2, cy: hh / 2, s };
-  const list = seats();
-  const m = mine();
-  drawPlan(ctx, planView, {
-    counts: counts(list),
-    mine: m && { key: keyOf(m), section: m.section, row: m.row },
-    others: list.filter((x) => x !== m).map((x) => ({ key: keyOf(x), section: x.section, row: x.row, color: cfg.showGameRole && x.role ? ROLE_COLOR[x.role] : undefined })),
-  }, selected || undefined);
 }
 
 function renderFoot() {
@@ -192,7 +199,7 @@ function renderFoot() {
     h("div", { class: "chips" },
       ...SECTION_NAMES.filter((s) => c[s]).map((s) => h("button", { type: "button", class: "chip" + (m?.section === s ? " on" : ""), onclick: () => showSection(s) }, `${s} 区 · ${c[s]}`)),
     ),
-    h("p", { class: "note" }, "只显示大神昵称、你选的区（和排）以及标签；不填座号。分区按公开座位图画，排数是估算的。"),
+    h("p", { class: "note" }, "只显示大神昵称、你选的区（和排）以及标签；不填座号。场馆照广州体育馆 1 号馆的官方分区和实拍搭：活动看台 AA–JJ、固定看台 A–J、高看台 K–N，座椅是场馆里的真实颜色。"),
     cfg.promoLink && h("p", { class: "promo" }, cfg.promoText ? cfg.promoText + " " : "", h("a", { href: cfg.promoLink, target: "_blank", rel: "noopener noreferrer" }, cfg.promoLink)),
   );
 }
@@ -233,10 +240,7 @@ function closeSheet() {
   const wrap = $("#sheet");
   wrap.hidden = true;
   wrap.replaceChildren();
-  if (selected) {
-    selected = "";
-    if (flat) drawFlat();
-  }
+  for (const v of both()) v.select(null);
 }
 
 function showPerson(key: string) {
@@ -255,29 +259,37 @@ function showPerson(key: string) {
   );
 }
 
+// showSection lists who sits in a section (a stand tapped, or its chip) and
+// offers the view from there.
 function showSection(name: string) {
   const list = seats().filter((s) => s.section === name).sort((a, b) => (a.row || 99) - (b.row || 99));
-  if (flat) {
-    selected = name;
-    drawFlat();
-  } else pano?.flySection(name);
-  if (!list.length) return openSheet(`${name} 区`, h("h3", null, `${name} 区`), h("p", { class: "muted" }, "这个区还没人选。"));
-  openSheet(`${name} 区`, h("h3", null, `${name} 区 · ${list.length} 人`), h("ul", { class: "people" }, ...list.slice(0, 100).map(personRow)), list.length > 100 && h("p", { class: "muted small" }, `只列前 100 位。`));
+  const level = levelOf(name);
+  const look = pano && h("button", { type: "button", class: "btn btn-block", onclick: () => { closeSheet(); setFlat(false); pano?.spin(false); setEye(`${name} 区`); setTimeout(() => pano?.lookFrom(name), 60); } }, "从这里看舞台（第一人称）");
+  openSheet(`${name} 区`,
+    h("h3", null, `${name} 区${list.length ? ` · ${list.length} 人` : ""}`),
+    h("p", { class: "muted small" }, `${level ? LEVELS[level] : ""} · 约 ${rowsOf(name)} 排`),
+    list.length ? h("ul", { class: "people" }, ...list.slice(0, 100).map(personRow)) : h("p", { class: "muted" }, "这个区还没人选。"),
+    list.length > 100 && h("p", { class: "muted small" }, `只列前 100 位。`),
+    look,
+  );
+  // After the sheet is up: closing it clears the highlight.
+  for (const v of both()) v.select(name);
+  if (!eye) view()?.flySection(name);
 }
 
 function openBind() {
   const current = mine();
   const form = { section: current?.section || "", row: current?.row || 0, tag: current?.tag || "", days: new Set([day]) };
   const dayBoxes = h("div", { class: "pick-days" });
-  const sectionSel = h("select", { id: "f-section", onchange: () => { form.section = sectionSel.value; form.row = Math.min(form.row, maxRow(form.section)); rowsFill(); sync(); } },
+  const sectionSel = h("select", { id: "f-section", onchange: () => { form.section = sectionSel.value; form.row = Math.min(form.row, rowsOf(form.section)); rowsFill(); sync(); } },
     h("option", { value: "" }, "选区"),
-    ...([["内圈看台", (s: string) => s.length === 2], ["中圈看台", (s: string) => s.length === 1 && s <= "J"], ["外圈看台", (s: string) => s.length === 1 && s > "J"]] as [string, (s: string) => boolean][])
-      .map(([label, f]) => h("optgroup", { label }, ...SECTION_NAMES.filter(f).map((s) => h("option", { value: s }, `${s} 区`)))),
+    ...([["lower", "活动看台（内圈）"], ["middle", "固定看台（中圈）"], ["upper", "高看台（顶层）"]] as [Level, string][])
+      .map(([level, label]) => h("optgroup", { label }, ...SECTION_NAMES.filter((s) => levelOf(s) === level).map((s) => h("option", { value: s }, `${s} 区`)))),
   );
   sectionSel.value = form.section;
   const rowSel = h("select", { id: "f-row", onchange: () => { form.row = Number(rowSel.value); sync(); } });
   const rowsFill = () => {
-    const n = maxRow(form.section) || 12;
+    const n = rowsOf(form.section) || 18;
     rowSel.replaceChildren(h("option", { value: "0" }, "不填（只显示到区）"), ...Array.from({ length: n }, (_, i) => h("option", { value: String(i + 1) }, `第 ${i + 1} 排`)));
     rowSel.value = String(form.row || 0);
   };
@@ -379,7 +391,7 @@ function openPoster() {
       total: list.length,
       counts: counts(list),
       mine: { key: keyOf(m), section: m.section, row: m.row },
-      others: list.filter((x) => x !== m).map((x) => ({ key: keyOf(x), section: x.section, row: x.row })),
+      others: list.filter((x) => x !== m).map((x) => ({ key: keyOf(x), section: x.section, row: x.row, color: cfg.showGameRole && x.role ? ROLE_COLOR[x.role] : undefined })),
     });
   } catch {
     return toast("海报没画出来，再试一次");
@@ -437,26 +449,27 @@ async function loadAll(first = false) {
 async function switchDay(d: string) {
   if (d === day) return;
   day = d;
-  selected = "";
   render();
 }
 
 // --- 3D / 2D -------------------------------------------------------------------
 
 function setFlat(on: boolean) {
+  if (!on && !pano) return;
   flat = on;
-  $("#c3d").hidden = on;
-  $("#figs").hidden = on;
-  $("#c2d").hidden = !on;
-  if (on) $("#here").hidden = true;
+  eye = "";
+  $("#v3").hidden = on;
+  $("#v2").hidden = !on;
   pano?.spin(false);
   render();
 }
 
-function start3d() {
+function startViews() {
+  const onTap = (f: Figure) => showPerson(f.key);
+  const onSection = (name: string | null) => name && showSection(name);
+  plan = createPlan($("#c2d"), $("#figs2"), $("#here2"), onTap, onSection);
   try {
-    const p = createPanorama($("#c3d"), $("#figs"), $("#here"), (f) => showPerson(f.key), () => {});
-    pano = p;
+    pano = createPanorama($("#c3d"), $("#figs"), $("#here"), onTap, onSection);
     $<HTMLCanvasElement>("#c3d").addEventListener("webglcontextlost", () => {
       pano?.dispose();
       pano = null;
@@ -464,20 +477,10 @@ function start3d() {
     });
   } catch {
     // No WebGL (driver blocklist, web-view without it, hardware acceleration
-    // off): the flat plan does everything but the 3D.
+    // off): the 2D seat map does everything but the 3D.
     pano = null;
     setFlat(true);
   }
-}
-
-function startFlatInput() {
-  const c = $<HTMLCanvasElement>("#c2d");
-  c.addEventListener("click", (e) => {
-    const r = c.getBoundingClientRect();
-    const s = sectionAt(planView, e.clientX - r.left, e.clientY - r.top);
-    if (s) showSection(s);
-  });
-  window.addEventListener("resize", () => flat && drawFlat());
 }
 
 // The host may inject its adapter after this script runs: DashenSeat.setAdapter.
@@ -489,11 +492,10 @@ declare global {
 
 function boot() {
   shell();
-  startFlatInput();
+  startViews();
   if (/(^|[#&])2d\b/.test(location.hash)) setFlat(true);
-  else start3d();
   window.DashenSeat = {
-    version: "0.1.0",
+    version: "0.2.0",
     setAdapter(a) {
       window.DashenSeatAdapter = a;
       ({ adapter, demo } = resolveAdapter(cfg.tags));
